@@ -923,6 +923,601 @@ def write_multiscale_labels(
     return dask_delayed_jobs
 
 
+def initialize_array(
+    shape: tuple[int, ...],
+    dtype: np.dtype | str,
+    group: zarr.Group,
+    scaler: Scaler = Scaler(),
+    chunks: tuple[Any, ...] | int | None = None,
+    fmt: Format | None = None,
+    axes: AxesType = None,
+    coordinate_transformations: list[list[dict[str, Any]]] | None = None,
+    storage_options: JSONDict | list[JSONDict] | None = None,
+    name: str | None = None,
+    **metadata: str | JSONDict | list[JSONDict],
+) -> tuple[list[zarr.Array], list[dict[str, Any]]]:
+    """Initialize zarr arrays for a multiscale pyramid without writing data.
+
+    This function creates the zarr array structure and metadata for a multiscale
+    pyramid, allowing subsequent writes to individual timepoints or regions.
+
+    :param shape: Shape of the level-0 array
+    :param dtype: Data type for the arrays
+    :param group: The group within the zarr store to create arrays in
+    :param scaler: Scaler implementation for determining pyramid levels
+    :param chunks: The size of the saved chunks (deprecated, use storage_options)
+    :param fmt: The format of the ome_zarr data which should be used
+    :param axes: List of axes names or dicts
+    :param coordinate_transformations: List of transformations for each path
+    :param storage_options: Options to be passed on to the storage backend
+    :param name: Name for the multiscales metadata
+    :param metadata: Additional metadata
+    :return: Tuple of (list of zarr arrays, list of dataset metadata dicts)
+    """
+    fmt = check_format(group, fmt)
+
+    if fmt.version in ("0.1", "0.2"):
+        # v0.1 and v0.2 are strictly 5D
+        shape_5d: tuple[Any, ...] = (*(1,) * (5 - len(shape)), *shape)
+        shape = shape_5d
+        axes = None
+
+    dims = len(shape)
+    axes = _get_valid_axes(dims, axes, fmt)
+
+    if chunks is not None:
+        msg = """The 'chunks' argument is deprecated and will be removed in version 0.5.
+Please use the 'storage_options' argument instead."""
+        warnings.warn(msg, DeprecationWarning)
+
+    # Calculate pyramid shapes
+    max_layer: int = scaler.max_layer if scaler is not None else 0
+    shapes = []
+
+    # Create a dummy array to calculate shapes
+    dummy_array = da.zeros(shape, dtype=dtype)
+    current_array = dummy_array
+
+    for path in range(max_layer + 1):
+        shapes.append(current_array.shape)
+        if path < max_layer and scaler is not None:
+            # Use scaler's resize_image method to get the downsampled shape
+            current_array = scaler.resize_image(current_array)
+
+    # Create zarr arrays for each pyramid level
+    arrays = []
+    datasets = []
+
+    for path, level_shape in enumerate(shapes):
+        options = _resolve_storage_options(storage_options, path)
+
+        # Handle chunks and shards
+        chunks_opt = options.pop("chunks", chunks)
+        if chunks_opt is not None:
+            chunks_opt = _retuple(chunks_opt, level_shape)
+            # Ensure chunks don't exceed array dimensions
+            chunks_opt = tuple(min(c, s) for c, s in zip(chunks_opt, level_shape))
+
+        shards_opt = options.pop("shards", None)
+        if shards_opt is not None:
+            shards_opt = _retuple(shards_opt, level_shape)
+            # Ensure shards don't exceed array dimensions and are multiples of chunks
+            if chunks_opt is not None:
+                shards_opt = tuple(
+                    min(s, level_shape[i]) if level_shape[i] > 0 else s
+                    for i, s in enumerate(shards_opt)
+                )
+                # Ensure shards are multiples of chunks
+                shards_opt = tuple(
+                    max(c, (s // c) * c) if c > 0 else s
+                    for c, s in zip(chunks_opt, shards_opt)
+                )
+
+        # Setup zarr creation kwargs
+        kwargs: dict[str, Any] = {
+            "shape": level_shape,
+            "dtype": dtype,
+            "chunks": chunks_opt,
+        }
+
+        zarr_format = fmt.zarr_format
+        if zarr_format == 2:
+            kwargs["dimension_separator"] = "/"
+            kwargs["compressor"] = options.pop("compressor", _blosc_compressor())
+            # Zarr v2 doesn't support shards, so ignore shards_opt
+        else:
+            # Zarr v3
+            kwargs["chunk_key_encoding"] = fmt.chunk_key_encoding
+            if axes is not None:
+                kwargs["dimension_names"] = [
+                    a["name"] for a in axes if isinstance(a, dict)
+                ]
+            if "compressor" in options:
+                kwargs["compressor"] = options.pop("compressor")
+            if shards_opt is not None:
+                kwargs["shards"] = shards_opt
+
+        # Create the zarr array
+        array = group.create_array(str(path), **kwargs)
+        arrays.append(array)
+        datasets.append({"path": str(path)})
+
+    # Setup coordinate transformations
+    if coordinate_transformations is None:
+        coordinate_transformations = fmt.generate_coordinate_transformations(shapes)
+
+    fmt.validate_coordinate_transformations(
+        dims, len(datasets), coordinate_transformations
+    )
+
+    if coordinate_transformations is not None:
+        for dataset, transform in zip(datasets, coordinate_transformations):
+            dataset["coordinateTransformations"] = transform
+
+    # Write multiscales metadata
+    write_multiscales_metadata(group, datasets, fmt, axes, name, **metadata)
+
+    return arrays, datasets
+
+
+def write_single_timepoint(
+    arrays: list[zarr.Array],
+    data: ArrayLike,
+    t: int,
+    scaler: Scaler = Scaler(),
+    axes: AxesType = None,
+    fmt: Format | None = None,
+) -> None:
+    """Write a single timepoint to pre-initialized zarr arrays.
+
+    :param arrays: List of zarr arrays for each pyramid level (from initialize_array)
+    :param data: Single timepoint data (without time dimension)
+    :param t: Timepoint index to write to
+    :param scaler: Scaler for downsampling to pyramid levels
+    :param axes: Axis configuration (needed to locate time axis)
+    :param fmt: Format specification
+    """
+    if not arrays:
+        raise ValueError("No arrays provided - call initialize_array first")
+
+    # Get format and validate axes
+    if fmt is None:
+        # Try to infer from zarr format
+        zarr_format = (
+            arrays[0]._store_version if hasattr(arrays[0], "_store_version") else 2
+        )
+        fmt = FormatV04() if zarr_format == 2 else CurrentFormat()
+
+    # Handle axes
+    if fmt.version in ("0.1", "0.2"):
+        axes = None
+        # For v0.1/0.2, assume 5D with time as first dimension
+        time_axis = 0
+    else:
+        if axes is None:
+            # Try to guess based on array dimensions
+            ndim = len(arrays[0].shape)
+            if ndim == 2:
+                axes = ["y", "x"]
+            elif ndim == 5:
+                axes = ["t", "c", "z", "y", "x"]
+            elif ndim == 4:
+                axes = ["t", "c", "y", "x"]
+            else:
+                raise ValueError("axes must be provided for this dimensionality")
+
+        # Find time axis
+        if isinstance(axes, str):
+            axes_list = list(axes.lower())
+        else:
+            axes_list = [
+                (
+                    a.lower()
+                    if isinstance(a, str)
+                    else (
+                        a.get("name", "").lower()
+                        if isinstance(a, dict) and "name" in a
+                        else ""
+                    )
+                )
+                for a in axes
+            ]
+
+        if "t" not in axes_list:
+            raise ValueError("Time axis 't' not found in axes")
+
+        time_axis = axes_list.index("t")
+
+    # Validate timepoint index
+    total_t = arrays[0].shape[time_axis]
+    if t < 0 or t >= total_t:  # Fixed: use >= instead of >
+        raise ValueError(f"Timepoint index {t} is out of bounds [0, {total_t})")
+
+    # Convert data to dask array if needed
+    if isinstance(data, np.ndarray):
+        # Use chunks from the first level array, excluding time dimension
+        level0_chunks = list(arrays[0].chunks)
+        level0_chunks.pop(time_axis)
+        data = da.from_array(data, chunks=tuple(level0_chunks))
+
+    # Write to each pyramid level
+    current_data = data
+    for level, array in enumerate(arrays):
+        # Downsample for levels > 0
+        if level > 0 and scaler is not None:
+            current_data = scaler.resize_image(current_data)
+
+        # Create selection tuple for the timepoint
+        selection = [slice(None)] * array.ndim
+        selection[0] = t
+
+        # Compute and write the data
+        computed_data = (
+            current_data.compute()
+            if isinstance(current_data, da.Array)
+            else current_data
+        )
+        array[tuple(selection)] = computed_data
+
+
+def initialize_label_arrays(
+    shape: tuple[int, ...],
+    dtype: np.dtype | str,
+    group: zarr.Group,
+    label_name: str = "label",
+    scaler: Scaler = Scaler(),
+    chunks: tuple[Any, ...] | int | None = None,
+    fmt: Format | None = None,
+    axes: AxesType = None,
+    coordinate_transformations: list[list[dict[str, Any]]] | None = None,
+    storage_options: JSONDict | list[JSONDict] | None = None,
+    colors: list[JSONDict] | None = None,
+    properties: list[JSONDict] | None = None,
+    **metadata: str | JSONDict | list[JSONDict],
+) -> tuple[list[zarr.Array], list[dict[str, Any]]]:
+    """Initialize zarr arrays for label data with multiscale pyramid.
+
+    This function creates label arrays with proper OME-NGFF metadata.
+    Labels always have channel dimension = 1, regardless of image channels.
+
+    :param shape: Shape of the level-0 label array (should match image shape but c=1)
+    :param dtype: Data type for the label arrays (preferably integer types)
+    :param group: The zarr group to create label structures in
+    :param label_name: Name of the label dataset
+    :param scaler: Scaler implementation for determining pyramid levels
+    :param chunks: The size of the saved chunks (deprecated, use storage_options)
+    :param fmt: The format of the ome_zarr data which should be used
+    :param axes: List of axes names or dicts
+    :param coordinate_transformations: List of transformations for each path
+    :param storage_options: Options to be passed on to the storage backend
+    :param colors: Color specifications for label values
+    :param properties: Additional properties for label values
+    :param metadata: Additional metadata
+    :return: Tuple of (list of zarr arrays, list of dataset metadata dicts)
+    """
+    fmt = check_format(group, fmt)
+
+    # Ensure dtype is appropriate for labels
+    if isinstance(dtype, str):
+        dtype = np.dtype(dtype)
+
+    if dtype == np.bool_:
+        dtype = np.uint8
+    elif not np.issubdtype(dtype, np.integer):
+        LOGGER.warning(f"Label dtype {dtype} is not integer, using uint16")
+        dtype = np.uint16
+
+    if fmt.version in ("0.1", "0.2"):
+        # v0.1 and v0.2 are strictly 5D
+        shape_5d: tuple[Any, ...] = (*(1,) * (5 - len(shape)), *shape)
+        shape = shape_5d
+        axes = None
+
+    dims = len(shape)
+    axes = _get_valid_axes(dims, axes, fmt)
+
+    if chunks is not None:
+        msg = """The 'chunks' argument is deprecated and will be removed in version 0.5.
+Please use the 'storage_options' argument instead."""
+        warnings.warn(msg, DeprecationWarning)
+
+    # Create labels group if it doesn't exist
+    if "labels" not in group:
+        labels_group = group.create_group("labels")
+    else:
+        labels_group = group["labels"]
+
+    # Create or get existing label group
+    label_group = labels_group.require_group(label_name)
+
+    # Calculate pyramid shapes with c=1 for labels
+    max_layer: int = scaler.max_layer if scaler is not None else 0
+    shapes = []
+
+    # Create dummy array to calculate shapes, but force c=1 for labels
+    dummy_shape = list(shape)
+    if axes is not None:
+        # Find channel axis and set to 1
+        axes_list = [
+            a.lower() if isinstance(a, str) else a["name"].lower() for a in axes
+        ]
+        if "c" in axes_list:
+            c_axis = axes_list.index("c")
+            dummy_shape[c_axis] = 1
+
+    dummy_array = da.zeros(tuple(dummy_shape), dtype=dtype)
+    current_array = dummy_array
+
+    for path in range(max_layer + 1):
+        shapes.append(current_array.shape)
+        if path < max_layer and scaler is not None:
+            # Use scaler's resize_image method to get the downsampled shape
+            current_array = scaler.resize_image(current_array)
+
+    # Create zarr arrays for each pyramid level
+    arrays = []
+    datasets = []
+
+    for path, level_shape in enumerate(shapes):
+        options = _resolve_storage_options(storage_options, path)
+
+        # Handle chunks and shards for labels
+        chunks_opt = options.pop("chunks", chunks)
+        if chunks_opt is not None:
+            chunks_opt = _retuple(chunks_opt, level_shape)
+            # Ensure channel chunk matches c=1 if channel axis exists
+            if axes is not None:
+                axes_list = [
+                    a.lower() if isinstance(a, str) else a["name"].lower() for a in axes
+                ]
+                if "c" in axes_list:
+                    c_axis = axes_list.index("c")
+                    chunks_opt = list(chunks_opt)
+                    chunks_opt[c_axis] = 1
+                    chunks_opt = tuple(chunks_opt)
+            # Ensure chunks don't exceed array dimensions
+            chunks_opt = tuple(min(c, s) for c, s in zip(chunks_opt, level_shape))
+
+        shards_opt = options.pop("shards", None)
+        if shards_opt is not None:
+            shards_opt = _retuple(shards_opt, level_shape)
+            # Ensure channel shard matches c=1 if channel axis exists
+            if axes is not None:
+                axes_list = [
+                    (
+                        a.lower()
+                        if isinstance(a, str)
+                        else (
+                            a.get("name", "").lower()
+                            if isinstance(a, dict) and "name" in a
+                            else ""
+                        )
+                    )
+                    for a in axes
+                ]
+                if "c" in axes_list:
+                    c_axis = axes_list.index("c")
+                    shards_opt = list(shards_opt)
+                    shards_opt[c_axis] = 1
+                    shards_opt = tuple(shards_opt)
+            # Ensure shards don't exceed array dimensions and are multiples of chunks
+            if chunks_opt is not None:
+                shards_opt = tuple(
+                    min(s, level_shape[i]) if level_shape[i] > 0 else s
+                    for i, s in enumerate(shards_opt)
+                )
+                # Ensure shards are multiples of chunks
+                shards_opt = tuple(
+                    max(c, (s // c) * c) if c > 0 else s
+                    for c, s in zip(chunks_opt, shards_opt)
+                )
+
+        # Setup zarr creation kwargs
+        kwargs: dict[str, Any] = {
+            "shape": level_shape,
+            "dtype": dtype,
+            "chunks": chunks_opt,
+        }
+
+        zarr_format = fmt.zarr_format
+        if zarr_format == 2:
+            kwargs["dimension_separator"] = "/"
+            kwargs["compressor"] = options.pop("compressor", _blosc_compressor())
+            # Zarr v2 doesn't support shards, so ignore shards_opt
+        else:
+            # Zarr v3
+            kwargs["chunk_key_encoding"] = fmt.chunk_key_encoding
+            if axes is not None:
+                kwargs["dimension_names"] = [
+                    a["name"] for a in axes if isinstance(a, dict)
+                ]
+            if "compressor" in options:
+                kwargs["compressor"] = options.pop("compressor")
+        zarr_format = fmt.zarr_format
+        if zarr_format == 2:
+            kwargs["dimension_separator"] = "/"
+            kwargs["compressor"] = options.pop("compressor", _blosc_compressor())
+            # Zarr v2 doesn't support shards, so ignore shards_opt
+        else:
+            # Zarr v3
+            kwargs["chunk_key_encoding"] = fmt.chunk_key_encoding
+            if axes is not None:
+                kwargs["dimension_names"] = [
+                    a["name"] for a in axes if isinstance(a, dict)
+                ]
+            if "compressor" in options:
+                kwargs["compressor"] = options.pop("compressor")
+            if shards_opt is not None:
+                kwargs["shards"] = shards_opt
+
+        # Create the zarr array
+        array = label_group.create_array(str(path), **kwargs)
+        arrays.append(array)
+        datasets.append({"path": str(path)})
+
+    # Setup coordinate transformations for labels
+    if coordinate_transformations is None:
+        coordinate_transformations = fmt.generate_coordinate_transformations(shapes)
+
+    fmt.validate_coordinate_transformations(
+        dims, len(datasets), coordinate_transformations
+    )
+
+    if coordinate_transformations is not None:
+        for dataset, transform in zip(datasets, coordinate_transformations):
+            dataset["coordinateTransformations"] = transform
+    write_multiscales_metadata(label_group, datasets, fmt, axes, label_name, **metadata)
+
+    # Write image-label metadata directly to label_group
+    image_label_metadata = {}
+    if colors is not None:
+        image_label_metadata["colors"] = colors
+    if properties is not None:
+        image_label_metadata["properties"] = properties
+    image_label_metadata["version"] = fmt.version
+
+    add_metadata(label_group, {"image-label": image_label_metadata}, fmt=fmt)
+
+    # Update root labels list in labels_group
+    current_labels = list(labels_group.attrs.get("labels", []))
+    if label_name not in current_labels:
+        current_labels.append(label_name)
+        labels_group.attrs.update({"labels": current_labels})
+
+    return arrays, datasets
+
+
+def write_single_label_timepoint(
+    arrays: list[zarr.Array],
+    label_data: ArrayLike,
+    t: int,
+    scaler: Scaler = Scaler(),
+    axes: AxesType = None,
+    fmt: Format | None = None,
+) -> None:
+    """Write a single timepoint of label data to pre-initialized label zarr arrays.
+
+    :param arrays: List of label zarr arrays for each pyramid level (from initialize_label_arrays)
+    :param label_data: Single timepoint label data (without time dimension)
+    :param t: Timepoint index to write to
+    :param scaler: Scaler for downsampling to pyramid levels
+    :param axes: Axis configuration (needed to locate time axis)
+    :param fmt: Format specification
+    """
+    if not arrays:
+        raise ValueError(
+            "No label arrays provided - call initialize_label_arrays first"
+        )
+
+    # Get format and validate axes
+    if fmt is None:
+        # Try to infer from zarr format
+        zarr_format = (
+            arrays[0]._store_version if hasattr(arrays[0], "_store_version") else 2
+        )
+        fmt = FormatV04() if zarr_format == 2 else CurrentFormat()
+
+    # Handle axes
+    if fmt.version in ("0.1", "0.2"):
+        axes = None
+        # For v0.1/0.2, assume 5D with time as first dimension
+        time_axis = 0
+    else:
+        if axes is None:
+            # Try to guess based on array dimensions
+            ndim = len(arrays[0].shape)
+            if ndim == 2:
+                axes = ["y", "x"]
+            elif ndim == 5:
+                axes = ["t", "c", "z", "y", "x"]
+            elif ndim == 4:
+                axes = ["t", "c", "y", "x"]
+            else:
+                raise ValueError("axes must be provided for this dimensionality")
+
+        # Find time axis
+        if isinstance(axes, str):
+            axes_list = list(axes.lower())
+        else:
+            axes_list = [
+                a.lower() if isinstance(a, str)
+                else a.get("name", "").lower() if isinstance(a, dict) and "name" in a
+                else ""
+                for a in axes
+            ]
+
+        if "t" not in axes_list:
+            raise ValueError("Time axis 't' not found in axes")
+
+        time_axis = axes_list.index("t")
+
+    # Validate timepoint index
+    total_t = arrays[0].shape[time_axis]
+    if t < 0 or t > total_t:
+        raise ValueError(f"Timepoint index {t} is out of bounds [0, {total_t})")
+
+    # Ensure label data has correct channel dimension (c=1)
+    if axes is not None:
+        axes_list = [
+                a.lower() if isinstance(a, str)
+                else a.get("name", "").lower() if isinstance(a, dict) and "name" in a
+                else ""
+                for a in axes
+            ]
+        if "c" in axes_list:
+            c_axis = axes_list.index("c")
+            # Adjust for time axis removal
+            if c_axis > time_axis:
+                c_axis -= 1
+
+            # Ensure label data has c=1
+            expected_shape = list(arrays[0].shape)
+            expected_shape.pop(time_axis)  # Remove time dimension
+            expected_shape[c_axis] = 1  # Force c=1
+
+            # Reshape label_data if needed
+            if isinstance(label_data, (np.ndarray, da.Array)):
+                current_shape = list(label_data.shape)
+                if len(current_shape) == len(expected_shape):
+                    if current_shape[c_axis] != 1:
+                        # Force channel dimension to 1 by taking first channel or adding dimension
+                        if current_shape[c_axis] > 1:
+                            # Take only first channel
+                            slicing = [slice(None)] * len(current_shape)
+                            slicing[c_axis] = slice(0, 1)
+                            label_data = label_data[tuple(slicing)]
+                        else:
+                            # Expand dims if c=0
+                            label_data = np.expand_dims(label_data, axis=c_axis)
+
+    # Convert data to dask array if needed
+    if isinstance(label_data, np.ndarray):
+        # Use chunks from the first level array, excluding time dimension
+        level0_chunks = list(arrays[0].chunks)
+        level0_chunks.pop(time_axis)
+        label_data = da.from_array(label_data, chunks=tuple(level0_chunks))
+
+    # Write to each pyramid level
+    current_data = label_data
+
+    for level, array in enumerate(arrays):
+        # Downsample for levels > 0 (using order=0 for labels to preserve discrete values)
+        if level > 0 and scaler is not None:
+            current_data = scaler.resize_image(current_data)
+
+        # Create selection tuple for the timepoint
+        selection = [slice(None)] * array.ndim
+        selection[time_axis] = t
+
+        # Compute and write the data
+        computed_data = (
+            current_data.compute()
+            if isinstance(current_data, da.Array)
+            else current_data
+        )
+        array[tuple(selection)] = computed_data
+
+
 def write_labels(
     labels: np.ndarray | da.Array,
     group: zarr.Group,
